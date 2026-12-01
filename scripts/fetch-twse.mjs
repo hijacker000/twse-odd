@@ -10,20 +10,30 @@ const TPEX_ODD_URL = "https://www.tpex.org.tw/www/zh-tw/afterTrading/odd";
 const TPEX_ROUND_URL = "https://www.tpex.org.tw/www/zh-tw/afterTrading/otc";
 
 const DATA_FILE = path.resolve("data/odd_history.json");
+const LOOKBACK_DAYS = 5; // 自動模式往前檢查最近 5 天，防止排程跨日漏抓
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function getTodayString() {
+function formatTaipeiDate(date) {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Taipei",
     year: "numeric",
     month: "2-digit",
     day: "2-digit"
-  }).formatToParts(new Date());
+  }).formatToParts(date);
 
   const y = parts.find((p) => p.type === "year").value;
   const m = parts.find((p) => p.type === "month").value;
   const d = parts.find((p) => p.type === "day").value;
   return `${y}${m}${d}`;
+}
+
+function getRecentDates(days) {
+  const dates = [];
+  const now = Date.now();
+  for (let i = days - 1; i >= 0; i--) {
+    dates.push(formatTaipeiDate(new Date(now - i * 86400000)));
+  }
+  return dates;
 }
 
 async function fetchJson(url) {
@@ -37,7 +47,6 @@ async function fetchJson(url) {
   return res.json();
 }
 
-// TWSE 漲跌幅計算
 function calcTwseChangeRate(closeStr, signStr, diffStr) {
   if (!closeStr || closeStr === "--") return "--";
   const close = parseFloat(closeStr.replace(/,/g, ""));
@@ -55,7 +64,6 @@ function calcTwseChangeRate(closeStr, signStr, diffStr) {
   return `${rate > 0 ? "+" : ""}${rate.toFixed(2)}%`;
 }
 
-// TPEx 漲跌幅計算 (TPEx 自帶 +/- 符號)
 function calcTpexChangeRate(closeStr, changeStr) {
   if (!closeStr || closeStr === "--") return "--";
   const close = parseFloat(closeStr.replace(/,/g, ""));
@@ -68,44 +76,22 @@ function calcTpexChangeRate(closeStr, changeStr) {
   return `${rate > 0 ? "+" : ""}${rate.toFixed(2)}%`;
 }
 
-async function main() {
-  await fs.mkdir(path.dirname(DATA_FILE), { recursive: true });
-
-  let historyData = {};
-  try {
-    const raw = await fs.readFile(DATA_FILE, "utf-8");
-    historyData = JSON.parse(raw);
-  } catch {
-    await fs.writeFile(DATA_FILE, "{}", "utf-8");
-  }
-
-  const manualDate = (process.env.TARGET_DATE || "").trim();
-  const isManual = manualDate.length === 8;
-  const targetDate = isManual ? manualDate : getTodayString();
+async function fetchOneDate(targetDate) {
   const tpexDate = `${targetDate.slice(0, 4)}/${targetDate.slice(4, 6)}/${targetDate.slice(6, 8)}`;
-
-  console.log(`========================================`);
-  console.log(`[執行目標] 日期: ${targetDate} (${isManual ? "手動指定" : "定時排程"})`);
-
-  if (!isManual && historyData[targetDate]) {
-    console.log(`[略過] ${targetDate} 資料已存在，無需重複抓取。`);
-    return;
-  }
-
   const stockMap = {};
 
-  // ----------------------------------------------------
+  console.log(`----------------------------------------`);
+  console.log(`[開始抓取] 日期: ${targetDate}`);
+
   // 1. TWSE (上市) - 零股
-  // ----------------------------------------------------
-  console.log(`[1/4 上市零股] 正在抓取 ${targetDate}...`);
   let twseOddPayload = null;
   try {
     const url = `${TWSE_ODD_URL}?date=${targetDate}&selectType=ALL&response=json`;
     twseOddPayload = await fetchJson(url);
-    if (twseOddPayload.stat !== "OK" || !Array.isArray(twseOddPayload.data)) {
-      console.log(`[1/4 上市零股] 無資料: ${twseOddPayload.stat || "休市或尚未產出"}`);
+    if (twseOddPayload.stat === "OK" && Array.isArray(twseOddPayload.data)) {
+      console.log(`[1/4 上市零股] 成功 (${twseOddPayload.data.length} 檔)`);
     } else {
-      console.log(`[1/4 上市零股] 成功取得 ${twseOddPayload.data.length} 檔`);
+      console.log(`[1/4 上市零股] 無資料: ${twseOddPayload.stat || "休市或尚未產出"}`);
     }
   } catch (err) {
     console.error(`[1/4 上市零股錯誤]: ${err.message}`);
@@ -113,10 +99,7 @@ async function main() {
 
   await sleep(2500);
 
-  // ----------------------------------------------------
   // 2. TWSE (上市) - 整股
-  // ----------------------------------------------------
-  console.log(`[2/4 上市整股] 正在抓取 ${targetDate}...`);
   const twseRoundMap = {};
   try {
     const url = `${TWSE_ROUND_URL}?date=${targetDate}&type=ALLBUT0999NOTIND&response=json`;
@@ -140,13 +123,12 @@ async function main() {
           volume: r[volIdx]
         };
       }
-      console.log(`[2/4 上市整股] 成功取得 ${Object.keys(twseRoundMap).length} 檔`);
+      console.log(`[2/4 上市整股] 成功 (${Object.keys(twseRoundMap).length} 檔)`);
     }
   } catch (err) {
     console.warn(`[2/4 上市整股警告]: ${err.message}`);
   }
 
-  // 合併上市資料
   if (twseOddPayload?.stat === "OK" && Array.isArray(twseOddPayload.data)) {
     const codeIdx = twseOddPayload.fields.indexOf("證券代號");
     const nameIdx = twseOddPayload.fields.indexOf("證券名稱");
@@ -181,10 +163,7 @@ async function main() {
 
   await sleep(2500);
 
-  // ----------------------------------------------------
   // 3. TPEx (上櫃) - 零股
-  // ----------------------------------------------------
-  console.log(`[3/4 上櫃零股] 正在抓取 ${tpexDate}...`);
   let tpexOddData = [];
   let tpexOddFields = [];
   try {
@@ -194,9 +173,9 @@ async function main() {
     if (table && Array.isArray(table.data) && table.data.length > 0) {
       tpexOddData = table.data;
       tpexOddFields = table.fields.map((f) => f.trim());
-      console.log(`[3/4 上櫃零股] 成功取得 ${tpexOddData.length} 檔`);
+      console.log(`[3/4 上櫃零股] 成功 (${tpexOddData.length} 檔)`);
     } else {
-      console.log(`[3/4 上櫃零股] 查無資料`);
+      console.log(`[3/4 上櫃零股] 無資料`);
     }
   } catch (err) {
     console.error(`[3/4 上櫃零股錯誤]: ${err.message}`);
@@ -204,10 +183,7 @@ async function main() {
 
   await sleep(2500);
 
-  // ----------------------------------------------------
   // 4. TPEx (上櫃) - 整股
-  // ----------------------------------------------------
-  console.log(`[4/4 上櫃整股] 正在抓取 ${tpexDate}...`);
   const tpexRoundMap = {};
   try {
     const url = `${TPEX_ROUND_URL}?date=${encodeURIComponent(tpexDate)}&type=EW&id=&response=json`;
@@ -231,13 +207,12 @@ async function main() {
           volume: r[volIdx]
         };
       }
-      console.log(`[4/4 上櫃整股] 成功取得 ${Object.keys(tpexRoundMap).length} 檔`);
+      console.log(`[4/4 上櫃整股] 成功 (${Object.keys(tpexRoundMap).length} 檔)`);
     }
   } catch (err) {
     console.warn(`[4/4 上櫃整股警告]: ${err.message}`);
   }
 
-  // 合併上櫃資料
   if (tpexOddData.length > 0) {
     const codeIdx = tpexOddFields.indexOf("代號");
     const nameIdx = tpexOddFields.indexOf("名稱");
@@ -270,25 +245,55 @@ async function main() {
     }
   }
 
-  // ----------------------------------------------------
-  // 5. 寫入儲存
-  // ----------------------------------------------------
-  const totalStocks = Object.keys(stockMap).length;
-  if (totalStocks === 0) {
-    console.log(`[略過] ${targetDate} 今日無任何上市櫃交易資料（可能為休市）。`);
+  return Object.keys(stockMap).length > 0 ? stockMap : null;
+}
+
+async function main() {
+  await fs.mkdir(path.dirname(DATA_FILE), { recursive: true });
+
+  let historyData = {};
+  try {
+    const raw = await fs.readFile(DATA_FILE, "utf-8");
+    historyData = JSON.parse(raw);
+  } catch {
+    await fs.writeFile(DATA_FILE, "{}", "utf-8");
+  }
+
+  const manualDate = (process.env.TARGET_DATE || "").trim();
+  const isManual = manualDate.length === 8;
+  const targetDates = isManual ? [manualDate] : getRecentDates(LOOKBACK_DAYS);
+
+  console.log(`模式: ${isManual ? "手動指定覆寫" : `自動排程檢查最近 ${LOOKBACK_DAYS} 天`}`);
+
+  let updatedCount = 0;
+  for (const dateStr of targetDates) {
+    if (!isManual && historyData[dateStr]) {
+      console.log(`[略過] ${dateStr} 已存在。`);
+      continue;
+    }
+
+    const stockMap = await fetchOneDate(dateStr);
+    if (stockMap) {
+      historyData[dateStr] = stockMap;
+      updatedCount++;
+      console.log(`[寫入暫存] ${dateStr} 共 ${Object.keys(stockMap).length} 檔`);
+    } else {
+      console.log(`[無交易資料] ${dateStr} 略過`);
+    }
+  }
+
+  if (updatedCount === 0) {
+    console.log(`[結束] 本次無新資料需要更新。`);
     return;
   }
 
-  historyData[targetDate] = stockMap;
-
-  // 保留最近 30 天
-  const sortedDates = Object.keys(historyData).sort().reverse().slice(0, 30);
   const trimmed = {};
-  for (const d of sortedDates) trimmed[d] = historyData[d];
+  for (const d of Object.keys(historyData).sort().reverse().slice(0, 30)) {
+    trimmed[d] = historyData[d];
+  }
 
   await fs.writeFile(DATA_FILE, JSON.stringify(trimmed), "utf-8");
-  console.log(`[完成] 已成功儲存 ${targetDate} (上市 + 上櫃共 ${totalStocks} 檔證券)`);
-  console.log(`========================================`);
+  console.log(`[完成] 本次共更新 ${updatedCount} 個交易日資料。`);
 }
 
 main().catch((err) => {
