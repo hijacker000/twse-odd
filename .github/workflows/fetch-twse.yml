@@ -2,8 +2,8 @@ name: TWSE Stock Fetch
 
 on:
   schedule:
-    - cron: '20 7,12 * * 1-5'  # 台北 15:20, 20:20 (週一至五)
-    - cron: '50 14 * * 1-5'    # 台北 22:50 (週一至五)
+    - cron: '23 7,12 * * 1-5'  # 台北 15:23, 20:23 (週一至五)
+    - cron: '47 14 * * 1-5'    # 台北 22:47 (週一至五)
   workflow_dispatch:
     inputs:
       target_date:
